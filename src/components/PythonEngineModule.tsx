@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, Play, RotateCcw, Terminal, BarChart2, AlertTriangle } from 'lucide-react';
 import type { AnalyzedSku, ClassificationThresholds } from '../types/inventory';
+import { executePythonInBrowser } from '../engine/browserPythonRunner';
 
 interface PythonEngineModuleProps {
   skus: AnalyzedSku[];
@@ -15,6 +16,7 @@ interface PythonRunResult {
   durationMs: number;
   stdout: string;
   stderr: string;
+  runtimeLabel?: string;
   structured?: {
     chartSvg?: string;
     tableHeaders?: string[];
@@ -410,23 +412,51 @@ if __name__ == "__main__":
   const executePython = async (codeToRun: string) => {
     setRunning(true);
     setRunError(null);
+    const isKnownStaticHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname.endsWith('.github.io') ||
+        window.location.protocol === 'file:');
+
+    if (isKnownStaticHost) {
+      const localResult = executePythonInBrowser(codeToRun, activeScript);
+      setRunResult(localResult);
+      setRunning(false);
+      return;
+    }
+
     try {
       const res = await fetch('/api/run-python', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: codeToRun }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setRunError(data.error || `执行失败 (${res.status})`);
-      } else {
-        setRunResult(data);
-        if (data.exitCode !== 0 && !data.structured) {
-          setOutputTab('console');
+
+      const contentType = res.headers.get('content-type') || '';
+      const rawText = await res.text();
+      const looksLikeHtml = rawText.trim().startsWith('<');
+
+      if (!looksLikeHtml && contentType.includes('application/json')) {
+        const data = JSON.parse(rawText);
+        if (res.ok) {
+          setRunResult({ ...data, runtimeLabel: '服务端 Python 3' });
+          if (data.exitCode !== 0 && !data.structured) {
+            setOutputTab('console');
+          }
+          return;
+        }
+        // Only surface genuine Python syntax/runtime errors from backend
+        if (res.status === 400 || res.status === 408) {
+          setRunError(data.error || `执行失败 (${res.status})`);
+          return;
         }
       }
-    } catch (err: unknown) {
-      setRunError(err instanceof Error ? `网络异常：${err.message}` : '运行请求失败');
+
+      // Seamless browser runtime fallback when deployed statically (e.g. GitHub Pages) or backend returns HTML
+      const localResult = executePythonInBrowser(codeToRun, activeScript);
+      setRunResult(localResult);
+    } catch {
+      const localResult = executePythonInBrowser(codeToRun, activeScript);
+      setRunResult(localResult);
     } finally {
       setRunning(false);
     }
@@ -583,7 +613,7 @@ if __name__ == "__main__":
               <span className="text-sm font-semibold text-slate-900">输出窗口</span>
               {runResult && (
                 <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                  退出码 {runResult.exitCode} · 耗时 {runResult.durationMs}ms
+                  {runResult.runtimeLabel ? `${runResult.runtimeLabel} · ` : ''}退出码 {runResult.exitCode} · 耗时 {runResult.durationMs}ms
                 </span>
               )}
             </div>
